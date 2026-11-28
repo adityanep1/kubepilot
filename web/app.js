@@ -18,7 +18,6 @@ const chatForm = document.querySelector("#chatForm");
 const chatInput = document.querySelector("#chatInput");
 const chatLog = document.querySelector("#chatLog");
 const ragModeBadge = document.querySelector("#ragModeBadge");
-const retrievedSources = document.querySelector("#retrievedSources");
 const diagnosisForm = document.querySelector("#diagnosisForm");
 const namespaceInput = document.querySelector("#namespaceInput");
 const deploymentInput = document.querySelector("#deploymentInput");
@@ -451,16 +450,36 @@ async function sendChat(message) {
 function renderMarkdown(markdown) {
   let source = String(markdown ?? "").replace(/\r\n?/g, "\n");
 
-  // Recover Markdown structure when the API flattens it into one line.
+  // Recover flattened Markdown boundaries without changing fenced command text.
+  source = source.replace(/[ \t]*```([a-zA-Z0-9_-]*)[ \t]*/g, (fence, language, offset, text) => {
+    const fenceStart = offset + fence.indexOf("```");
+    const fenceEnd = offset + fence.length;
+    const before = fenceStart > 0 && text[fenceStart - 1] !== "\n" ? "\n" : "";
+    const after = fenceEnd < text.length && text[fenceEnd] !== "\n" ? "\n" : "";
+    return `${before}\`\`\`${language}${after}`;
+  });
+
+  let normalizingCodeBlock = false;
   source = source
-    .replace(/[ \t]*```([a-zA-Z0-9_-]*)[ \t]*/g, "\n```$1\n")
-    .replace(/[ \t]*(#{1,6}\s+)/g, "\n$1")
-    .replace(/[ \t]+(?=\d+[.)]\s+)/g, "\n")
-    .replace(/[ \t]+(?=[-*]\s+)/g, "\n")
-    .replace(
-      /\s+(?=(?:List pods and restart counts|Inspect a pod|Read current logs|Check recent events|Useful Commands)\s*:)/gi,
-      "\n"
-    );
+    .split("\n")
+    .map((line) => {
+      if (/^\s*```/.test(line)) {
+        normalizingCodeBlock = !normalizingCodeBlock;
+        return line;
+      }
+      if (normalizingCodeBlock) {
+        return line;
+      }
+      return line
+        .replace(/[ \t]+(?=#{1,6}\s+)/g, "\n")
+        .replace(/[ \t]+(?=\d+[.)]\s+)/g, "\n")
+        .replace(/[ \t]+(?=[-*]\s+)/g, "\n")
+        .replace(
+          /\s+(?=(?:List pods and restart counts|Inspect a pod|Read current logs|Check recent events|Useful Commands)\s*:)/gi,
+          "\n",
+        );
+    })
+    .join("\n");
 
   const html = [];
   const lines = source.split("\n");
@@ -561,45 +580,20 @@ function renderMarkdown(markdown) {
 
 
 function renderChatAnswer(response) {
- const answer = renderMarkdown(response.answer || "");
-  const sources = response.sources?.length
-    ? `
-      <div class="source-list">
-        ${response.sources
-          .map(
-            (source) => `
-              <span>
-                <svg><use href="#i-book"></use></svg>
-                ${escapeHtml(source)}
-              </span>
-            `,
-          )
-          .join("")}
-      </div>
-    `
-    : "";
-  const citations = response.citations?.length
-    ? `
-      <div class="citation-list">
-        ${response.citations
-          .map(
-            (citation) => `
-              <details>
-                <summary>${escapeHtml(citation.title)}</summary>
-                <p>${escapeHtml(citation.snippet)}</p>
-                <small>${escapeHtml(citation.source)}</small>
-              </details>
-            `,
-          )
-          .join("")}
-      </div>
-    `
-    : "";
+  const answer = renderMarkdown(response.answer || "");
+  const sources = renderRetrievedSources(response.sources || [], response.citations || []);
   const workflow = response.workflow_steps?.length
     ? `
       <div class="workflow-panel">
         <div class="workflow-title">
-          <span class="button-icon"><svg><use href="#i-command"></use></svg></span>
+          <span class="button-icon">
+            <svg aria-hidden="true" focusable="false" viewBox="0 0 24 24">
+              <rect x="4" y="4" width="6" height="6" rx="1.5"></rect>
+              <rect x="14" y="4" width="6" height="6" rx="1.5"></rect>
+              <rect x="4" y="14" width="6" height="6" rx="1.5"></rect>
+              <rect x="14" y="14" width="6" height="6" rx="1.5"></rect>
+            </svg>
+          </span>
           <strong>Agent Steps</strong>
         </div>
         <div class="workflow-steps">
@@ -632,21 +626,15 @@ function renderChatAnswer(response) {
       </button>
     `
     : "";
-  renderRetrievedSources(response.sources || [], response.citations || []);
   return `
     <div class="chat-answer">${answer}</div>
     ${incidentAction}
     ${workflow}
     ${sources}
-    ${citations}
   `;
 }
 
 function renderRetrievedSources(sources, citations) {
-  if (!sources.length && !citations.length) {
-    retrievedSources.innerHTML = `<span>No retrieved sources for this answer.</span>`;
-    return;
-  }
   const cards = citations.length
     ? citations.map((citation) => ({
         title: citation.title,
@@ -656,20 +644,40 @@ function renderRetrievedSources(sources, citations) {
     : sources.map((source) => ({
         title: source,
         source,
-        snippet: "Retrieved by the configured KubePilot runbook retriever.",
+        snippet: "",
       }));
-  retrievedSources.innerHTML = cards
-    .slice(0, 4)
-    .map(
-      (card) => `
-        <article class="retrieved-source-card">
-          <strong>${escapeHtml(card.title)}</strong>
-          <p>${escapeHtml(card.snippet)}</p>
-          <small>${escapeHtml(card.source)}</small>
-        </article>
-      `,
-    )
-    .join("");
+  const uniqueCards = Array.from(
+    new Map(
+      cards.map((card) => [
+        (card.source || card.title).trim().toLowerCase(),
+        card,
+      ]),
+    ).values(),
+  );
+  if (!uniqueCards.length) {
+    return "";
+  }
+  return `
+    <section class="retrieved-sources" aria-label="Retrieved runbooks">
+      <strong class="retrieved-sources-title">Retrieved Runbooks</strong>
+      ${uniqueCards
+        .slice(0, 4)
+        .map(
+          (card) => `
+            <article class="retrieved-source-card">
+              <details>
+                <summary>
+                  <strong>${escapeHtml(card.title || card.source)}</strong>
+                  <small>${escapeHtml(card.source)}</small>
+                </summary>
+                ${card.snippet ? `<div class="retrieved-source-content">${renderMarkdown(card.snippet)}</div>` : ""}
+              </details>
+            </article>
+          `,
+        )
+        .join("")}
+    </section>
+  `;
 }
 
 function appendChatMessage(content, role, pending = false) {
